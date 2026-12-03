@@ -91,10 +91,16 @@ RUN_LIVE=1 python3 -m unittest discover -s tests   # + live aggregator queries
 
 ## Notes
 
-- **Hardware:** Pi 3 A+ + HDMI panel (via a scaler). Native 2048×1536 isn't
-  reachable on a Pi 3 (HDMI clock cap), so it feeds the scaler `1600×1200@60`
-  (`cmdline.txt`) which upscales. vc4 KMS is left off so the firmware framebuffer
-  persists from power-on (no signal drop at boot).
+- **Hardware:** Pi 3 A+ + HDMI panel (via an RTD2556VD scaler, no frame buffer).
+  The Pi feeds the panel-native 2048×1536 at 54.8 Hz / 180 MHz (`config.txt`
+  `hdmi_timings`, `hdmi_pixel_freq_limit`, 2048×1536 framebuffer, `gpu_mem=64`
+  with the full `start.elf`; the cut-down `start_cd.elf` only works with
+  `gpu_mem=16`, and a 2048×1536×32 framebuffer does not fit there). The scaler
+  only accepts a panel line rate of about 82–101 kHz (DCLK 190–220 MHz), so a
+  native mode needs ≥ ~175 MHz whatever the refresh; 205 MHz (60 Hz) was unstable
+  on the Pi 3. vc4 KMS is left off so the firmware framebuffer persists from
+  power-on (no signal drop at boot). The boot splash must be generated for the
+  same framebuffer size: `python3 tools/gen_splash.py --fb 2048x1536`.
 - **Production hardening:** read-only root overlay (writes vanish on reboot, so a
   power cut can't corrupt the card — edit with `sudo maintenance rw`, then
   `sudo maintenance ro`), RAM-only logs, never-give-up systemd restart, no swap.

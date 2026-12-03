@@ -14,6 +14,9 @@ esac
 
 RAW=/etc/coversplash/splash.raw
 [ -r "$RAW" ] || exit 0
+# fb size the raw was generated for (tools/gen_splash.py --fb); older assets
+# without the size file are 1600x1200.
+SIZE=$(cat /etc/coversplash/splash.size 2>/dev/null || echo 1600,1200)
 
 # Detach the framebuffer text console so nothing repaints over the splash.
 for v in /sys/class/vtconsole/vtcon*; do
@@ -22,11 +25,11 @@ for v in /sys/class/vtconsole/vtcon*; do
     esac
 done
 
-# Wait briefly for the framebuffer at 1600x1200, then paint ONCE. udev may not
+# Wait briefly for the framebuffer at that size, then paint ONCE. udev may not
 # have made the node yet this early, so create it.
 i=0
 while [ "$i" -lt 60 ]; do
-    if [ "$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)" = "1600,1200" ]; then
+    if [ "$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)" = "$SIZE" ]; then
         [ -e /dev/fb0 ] || mknod /dev/fb0 c 29 0 2>/dev/null
         cat "$RAW" > /dev/fb0 2>/dev/null
         break

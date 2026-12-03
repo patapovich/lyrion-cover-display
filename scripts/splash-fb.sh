@@ -7,6 +7,9 @@
 # locks the signal (~4.5s). The app paints the cover later (same /dev/fb0).
 RAW=__APPDIR__/assets/splash.raw
 [ -r "$RAW" ] || exit 0
+# fb size the raw was generated for (tools/gen_splash.py --fb); paint only into a
+# framebuffer of exactly that size. Older assets without the file are 1600x1200.
+SIZE=$(cat __APPDIR__/assets/splash.size 2>/dev/null || echo 1600,1200)
 
 # Detach the framebuffer text console (belt-and-suspenders; fbcon=map:1 too).
 for v in /sys/class/vtconsole/vtcon*; do
@@ -21,7 +24,7 @@ done
 # writes only tear, so we do not loop.
 i=0
 while [ "$i" -lt 100 ]; do
-    if [ "$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)" = "1600,1200" ]; then
+    if [ "$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)" = "$SIZE" ]; then
         cat "$RAW" > /dev/fb0 2>/dev/null || true
         break
     fi

@@ -12,3 +12,5 @@ esac
 mkdir -p "${DESTDIR}/etc/coversplash"
 cp -f __APPDIR__/assets/splash.raw \
       "${DESTDIR}/etc/coversplash/splash.raw" 2>/dev/null || true
+cp -f __APPDIR__/assets/splash.size \
+      "${DESTDIR}/etc/coversplash/splash.size" 2>/dev/null || true
