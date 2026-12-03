@@ -101,6 +101,8 @@ RUN_LIVE=1 python3 -m unittest discover -s tests   # + live aggregator queries
   on the Pi 3. vc4 KMS is left off so the firmware framebuffer persists from
   power-on (no signal drop at boot). The boot splash must be generated for the
   same framebuffer size: `python3 tools/gen_splash.py --fb 2048x1536`.
+  Converter (PCB800869 / RTD2556VD) notes and DDC tools live in the separate
+  https://github.com/patapovich/pcb800869-rtd2556vd repository.
 - **Production hardening:** read-only root overlay (writes vanish on reboot, so a
   power cut can't corrupt the card — edit with `sudo maintenance rw`, then
   `sudo maintenance ro`), RAM-only logs, never-give-up systemd restart, no swap.
