@@ -10,7 +10,7 @@
 # default). If the relay is inverted (converter dark at boot / on when idle),
 # set ACTIVE_LOW=0 AND change /boot/firmware/config.txt to `gpio=17=op,dh`.
 PIN=17
-ACTIVE_LOW=1
+ACTIVE_LOW=0
 
 on_level()  { [ "$ACTIVE_LOW" = 1 ] && echo dl || echo dh; }
 off_level() { [ "$ACTIVE_LOW" = 1 ] && echo dh || echo dl; }
