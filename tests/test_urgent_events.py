@@ -55,6 +55,12 @@ class TestUrgent(unittest.TestCase):
         finally:
             lst.close()
 
+    def test_stream_current_title_with_artist_suffix(self):
+        self.assertFalse(mod._urgent_line(
+            f"{MAC} playlist newsong Imik%20Si%20Mik%20-%20Hindi%20Zahra 0", "Imik Si Mik"))
+        self.assertTrue(mod._urgent_line(
+            f"{MAC} playlist newsong Stand%20Up%20-%20Hindi%20Zahra 1", "Imik Si Mik"))
+
     def test_line_parser(self):
         self.assertTrue(mod._urgent_line(f"{MAC} client disconnect"))
         self.assertFalse(mod._urgent_line(f"{MAC} playlist open spoton://x"))

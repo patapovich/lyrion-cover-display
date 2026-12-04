@@ -2585,8 +2585,10 @@ def _urgent_line(line: str, title: str | None = None) -> bool:
     if len(toks) < 2:
         return False
     cmd, sub = toks[1], (toks[2] if len(toks) > 2 else None)
-    if (cmd, sub) == ("playlist", "newsong") and title is not None and len(toks) > 3:
-        return toks[3] != title          # a repeat of the change already on screen
+    if (cmd, sub) == ("playlist", "newsong") and title and len(toks) > 3:
+        # A repeat of the change already on screen: newsong carries LMS's
+        # current_title, which for streams is "<title> - <artist>".
+        return not toks[3].startswith(title)
     return (cmd, sub) in _URGENT_EVENTS or (cmd, None) in _URGENT_EVENTS
 
 
@@ -2607,7 +2609,12 @@ def _events_urgent(listener, title: str | None = None) -> bool:
     if not data:
         return True                    # EOF: connection going down
     text = data.decode("utf-8", "replace")
-    return any(_urgent_line(line, title) for line in text.split("\n") if line.strip())
+    for line in text.split("\n"):
+        if line.strip() and _urgent_line(line, title):
+            if os.environ.get("LCD_GL_DEBUG"):
+                print(f"fade cut by: {unquote(line)[:120]}", flush=True)
+            return True
+    return False
 
 
 class _TrackArt:
