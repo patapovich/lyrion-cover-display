@@ -256,6 +256,12 @@ class LMSClient:
         # identify honestly but not as a scripting library.
         self._opener.addheaders = [
             ("User-Agent", "Mozilla/5.0 (compatible; lms-cover-display/1.0)")]
+        # Kept-alive HTTPS connection to the Spotify CDN for the fast 640 px
+        # covers (get_fast_bytes); paused for a minute after a failure.
+        import threading
+        self._cdn = None
+        self._cdn_lock = threading.Lock()
+        self._cdn_off_until = 0.0
         # track id -> artwork_url ("" = none) for online-library tracks,
         # insertion-ordered so the oldest entry is evicted first.
         self._lib_art: dict[int, str] = {}
@@ -286,6 +292,42 @@ class LMSClient:
             if len(data) > self.MAX_IMAGE_BYTES:
                 raise ValueError(f"cover exceeds {self.MAX_IMAGE_BYTES} bytes")
             return data
+
+    def get_fast_bytes(self, url: str) -> bytes:
+        """Cover bytes for an immediate paint. Spotify's fast 640 px variant
+        comes straight from its CDN over one kept-alive HTTPS connection
+        (~20-40 ms, vs ~0.1-1 s through the imageproxy, whose server-side
+        decode + PNG gains nothing at this size: the panel upscales either
+        way and the hi-res upgrade still comes through LMS). Anything else,
+        or a failure (no valid TLS before NTP on this RTC-less Pi, network),
+        goes through the imageproxy as always."""
+        m = _SCDN_FAST_ID.search(url or "")
+        now = time.monotonic()
+        if m and now >= self._cdn_off_until:
+            import http.client
+            with self._cdn_lock:
+                for attempt in (0, 1):         # a kept-alive socket may have gone stale
+                    try:
+                        if self._cdn is None:
+                            self._cdn = http.client.HTTPSConnection("i.scdn.co", timeout=3.0)
+                        self._cdn.request("GET", f"/image/{m.group(1)}",
+                                          headers={"User-Agent": _RADIO_UA})
+                        resp = self._cdn.getresponse()
+                        data = resp.read(self.MAX_IMAGE_BYTES + 1)
+                        if resp.status != 200 or len(data) > self.MAX_IMAGE_BYTES:
+                            raise OSError(f"HTTP {resp.status}, {len(data)} bytes")
+                        return data
+                    except Exception as exc:  # noqa: BLE001
+                        try:
+                            self._cdn.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self._cdn = None
+                        if attempt:
+                            self._cdn_off_until = now + 60.0
+                            print(f"[warn] direct Spotify art failed ({exc}); "
+                                  f"imageproxy for a minute", flush=True)
+        return self.get_bytes(url)
 
     def list_players(self) -> list[dict]:
         result = self.request("-", ["players", "0", 50])
@@ -533,6 +575,8 @@ _SCDN_HIRES = "ab67616d000082c1"   # 2000px ("original") class
 _SCDN_FAST = "ab67616d0000b273"    # 640px class
 _SCDN_MARK_HI = "i.scdn.co%2Fimage%2F" + _SCDN_HIRES
 _SCDN_MARK_LO = "i.scdn.co%2Fimage%2F" + _SCDN_FAST
+# The fast 640 px class wrapped in an imageproxy URL -> its CDN image id.
+_SCDN_FAST_ID = re.compile(r"i\.scdn\.co%2Fimage%2F(" + _SCDN_FAST + r"[0-9a-f]{24})(?=/|%|$)")
 
 
 def _img_spec(cfg: Config) -> str:
@@ -954,6 +998,18 @@ class Display:
         if self._fully_opaque(img):
             img.set_alpha(None)
         surf = pygame.Surface((w, h))
+        surf.blit(img, (0, 0))
+        return surf
+
+    def surface_from_decoded(self, mode: str, size, raw: bytes):
+        """decode_cover() for pixels already decoded (_predecode): the same
+        surface, built the same way (opaque -> plain copy, else the alpha
+        blit onto black)."""
+        pygame = self.pygame
+        img = pygame.image.frombuffer(raw, size, mode)
+        if mode == "RGBA" and self._fully_opaque(img):
+            img.set_alpha(None)
+        surf = pygame.Surface(size)
         surf.blit(img, (0, 0))
         return surf
 
@@ -2242,26 +2298,46 @@ def run(cfg: Config):
                     and np.next_cover_key != np.cover_key
                     and np.next_cover_key not in art.cache
                     and np.next_cover_key != art.prefetch_failed_key):
-                surf = None
-                final = True
-                if np.next_cover_hires_url:
-                    surf = _fetch_cover(client, display,
-                                        np.next_cover_hires_url)
-                if surf is None:
-                    surf = _fetch_cover(client, display, np.next_cover_url)
-                    final = not np.next_cover_hires_url
-                if surf is not None:
-                    art.cache[np.next_cover_key] = (surf, final)
-                    _trim_cache(art.cache)
+                # Download + PNG decode on a worker thread (another core);
+                # this loop only starts it and, once it is done, wraps the
+                # pixels — it stays free for events (a skip) meanwhile.
+                nk, nf = np.next_cover_key, art.next_fetch
+                if nf.busy(nk):
+                    heartbeat_at = min(heartbeat_at, time.monotonic() + 0.3)
+                elif nf.ready(nk):
+                    surf = None
+                    url, final = art.next_try
                     try:
-                        display.prewarm_background(surf)
+                        data = nf.take(nk)
+                        surf = (display.surface_from_decoded(*data)
+                                if isinstance(data, tuple) else display.decode_cover(data))
                     except Exception as exc:  # noqa: BLE001
-                        print(f"[warn] backdrop prewarm failed: {exc}",
-                              flush=True)
+                        print(f"[warn] prefetch failed ({url}): {exc}", flush=True)
+                    heavy_fired = True
+                    if surf is not None:
+                        art.cache[nk] = (surf, final)
+                        _trim_cache(art.cache)
+                        try:
+                            display.prewarm_background(surf)
+                        except Exception as exc:  # noqa: BLE001
+                            print(f"[warn] backdrop prewarm failed: {exc}",
+                                  flush=True)
+                    elif final and np.next_cover_hires_url and url == np.next_cover_hires_url:
+                        # Hi-res hiccup: the fast variant still gives an
+                        # instant swap (upgraded when it plays).
+                        art.next_try = (np.next_cover_url, False)
+                        nf.start(client, nk, np.next_cover_url)
+                        heartbeat_at = min(heartbeat_at, time.monotonic() + 0.3)
+                    else:
+                        # One attempt per key: the normal change-path (with its
+                        # bounded retry) covers it if this track actually plays.
+                        art.prefetch_failed_key = nk
                 else:
-                    # One attempt per key: the normal change-path (with its
-                    # bounded retry) covers it if this track actually plays.
-                    art.prefetch_failed_key = np.next_cover_key
+                    url = np.next_cover_hires_url or np.next_cover_url
+                    art.next_try = (url, True if np.next_cover_hires_url
+                                    else not np.next_cover_hires_url)
+                    nf.start(client, nk, url)
+                    heartbeat_at = min(heartbeat_at, time.monotonic() + 0.3)
 
             if heavy_fired:
                 # This pass's fetch budget is spent; wake shortly so the next
@@ -2312,10 +2388,28 @@ def _fetch_cover(client: LMSClient, display: Display, url: str,
     try:
         data = early.take(key) if early is not None else None
         if data is None:
-            data = client.get_bytes(url)
+            data = client.get_fast_bytes(url)
+        if isinstance(data, tuple):            # decoded on the download thread
+            return display.surface_from_decoded(*data)
         return display.decode_cover(data)
     except Exception as exc:  # noqa: BLE001  (network or decode failure)
         print(f"[warn] cover fetch/decode failed ({url}): {exc}", flush=True)
+        return None
+
+
+def _predecode(data: bytes):
+    """PNG bytes -> ("RGB" | "RGBA", (w, h), pixels) decoded by PIL, safe on a
+    worker thread (no pygame); None = leave it to pygame on the main thread
+    (other formats / modes: a JPEG decoder or palette handling could differ
+    from SDL_image's, a PNG's pixels cannot)."""
+    try:
+        from PIL import Image
+        img = Image.open(io.BytesIO(data))
+        if img.format != "PNG" or img.mode not in ("RGB", "RGBA"):
+            return None
+        img.load()
+        return img.mode, img.size, img.tobytes()
+    except Exception:  # noqa: BLE001  (pygame gets its own try)
         return None
 
 
@@ -2323,8 +2417,11 @@ class _BackgroundFetch:
     """One cover download on a worker thread, so the hi-res upgrade's slow
     LMS fetch (server-side fetch + resize: ~1-1.6s uncached for a Spotify
     2000px original) overlaps the fast variant's decode + paint instead of
-    starting after it. The bytes are decoded on the main thread, so pygame
-    never runs off it; urllib releases the GIL while it waits. At most one
+    starting after it. A PNG is also decoded there, by PIL (which releases
+    the GIL while it inflates: another core does the ~0.25 s 1536 px decode
+    while the main thread paints); the main thread only wraps the pixels
+    (surface_from_decoded), so pygame never runs off it. Other formats are
+    handed over as bytes. urllib releases the GIL while it waits. At most one
     download in flight: a skip burst must not queue resize work on LMS for
     tracks already gone (the upgrade then fetches synchronously as before).
     """
@@ -2344,7 +2441,8 @@ class _BackgroundFetch:
 
         def run():
             try:
-                box["data"] = client.get_bytes(url)
+                data = client.get_bytes(url)
+                box["data"] = _predecode(data) or data
             except Exception as exc:  # noqa: BLE001
                 box["err"] = exc
             finally:
@@ -2353,9 +2451,19 @@ class _BackgroundFetch:
         self.key, self._box, self._flight = key, box, done
         threading.Thread(target=run, name="cover-fetch", daemon=True).start()
 
+    def ready(self, key: str) -> bool:
+        """The download for `key` has finished (take() will not wait)."""
+        return (key is not None and key == self.key and self._flight is not None
+                and self._flight.is_set())
+
+    def busy(self, key: str) -> bool:
+        """A download for `key` is under way."""
+        return key is not None and key == self.key and not self.ready(key)
+
     def take(self, key: str):
-        """The downloaded bytes for `key` (waits for the download to end),
-        or None when none was started for it. Re-raises its error."""
+        """The download for `key` (waits for it to end): bytes, or a
+        _predecode() tuple; None when none was started for it. Re-raises its
+        error."""
         if key is None or key != self.key:
             return None
         box, done = self._box, self._flight
@@ -2410,6 +2518,8 @@ class _TrackArt:
         self.cache = {}      # cover_key -> (decoded surface, final); final
         #                      False = fast 640px cached, upgrade worthwhile
         self.hires_fetch = _BackgroundFetch()   # early hi-res download
+        self.next_fetch = _BackgroundFetch()    # next track's cover (prefetch)
+        self.next_try = ("", True)              # (url, final) of that download
         self.reset()
 
     def reset(self):

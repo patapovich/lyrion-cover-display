@@ -19,6 +19,8 @@ class FakeClient:
             raise OSError("boom")
         return b"bytes:" + url.encode()
 
+    get_fast_bytes = get_bytes     # the app's immediate-paint fetch
+
 
 class FakeDisplay:
     def decode_cover(self, data):
@@ -57,6 +59,38 @@ class TestBackgroundFetch(unittest.TestCase):
         self.assertEqual(bf.take("k1"), b"bytes:u1")
         self.assertIsNone(bf.take("k1"))           # taken once
 
+
+
+class TestReadyBusy(unittest.TestCase):
+    def test_ready_busy_and_predecoded_png(self):
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 3), (1, 2, 3)).save(buf, "PNG")
+        png = buf.getvalue()
+
+        class C:
+            def __init__(self):
+                self.gate = threading.Event()
+
+            def get_bytes(self, url):
+                self.gate.wait(5)
+                return png
+
+        c = C()
+        bf = mod._BackgroundFetch()
+        bf.start(c, "k", "u")
+        self.assertTrue(bf.busy("k"))
+        self.assertFalse(bf.ready("k"))
+        self.assertFalse(bf.busy("other"))
+        c.gate.set()
+        for _ in range(100):
+            if bf.ready("k"):
+                break
+            time.sleep(0.01)
+        self.assertTrue(bf.ready("k"))
+        mode, size, raw = bf.take("k")          # decoded on the worker thread
+        self.assertEqual((mode, size, raw[:3]), ("RGB", (4, 3), bytes((1, 2, 3))))
 
 if __name__ == "__main__":
     unittest.main()
