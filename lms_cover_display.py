@@ -1803,6 +1803,7 @@ def run(cfg: Config):
     # art.surface (station art) at render; station-art machinery untouched.
     radio = _RadioLookup()    # full state machine (see class docstring)
     last_track = None         # (title, artist, album, cover_key) — detects track changes
+    track_seen_at = 0.0       # when last_track last changed (text-only hold, below)
     last_state_id = None      # render identity, to avoid needless redraws
     idle_since = None         # entered stop / paused-blank at this monotonic time
     power_off_since = None    # player reported power=0 at this monotonic time
@@ -1901,6 +1902,7 @@ def run(cfg: Config):
                         # New track / resume -> show overlay, then let it fade.
                         if track != last_track or not was_playing:
                             last_track = track
+                            track_seen_at = now
                             text_until = (float("inf") if show_secs <= 0
                                           else now + show_secs + fade)
                         # --- radio cover lookup: (re)arm on song identity.
@@ -2102,14 +2104,35 @@ def run(cfg: Config):
                                    or last_state_id[0] != state
                                    or last_state_id[1] != art.last_key
                                    or last_state_id[3] != last_track)
+                        # Streams (Spot On) report a skip's new title a
+                        # moment before its artwork: a text-only change on
+                        # the same cover waits briefly for the cover, so a
+                        # skip is one transition to the new cover + title
+                        # (no stale-cover/new-title frame, no extra fade
+                        # delaying the cover fetch). Same album: the text
+                        # follows after the hold.
+                        hold_until = track_seen_at + _TEXT_HOLD
                         if (changed and getattr(display, "SMOOTH", False)
+                                and np.remote and last_state_id is not None
+                                and last_state_id[0] == state
+                                and last_state_id[1] == art.last_key
+                                and last_state_id[3] is not None
+                                and last_state_id[3][3] == last_track[3]
+                                and last_state_id[3][:3] != last_track[:3]
+                                and now < hold_until):
+                            heartbeat_at = min(heartbeat_at, hold_until)
+                            changed = None            # this pass: no frame
+                        if changed is None:
+                            pass
+                        elif (changed and getattr(display, "SMOOTH", False)
                                 and cfg.track_fade_seconds > 0 and not display.blanked):
                             # No abort on queued events: the track change itself
                             # queues several, and the fade is short.
                             display.crossfade(cover_now, np, alpha, cfg.track_fade_seconds)
                         else:
                             display.render(cover_now, np, alpha)
-                        last_state_id = state_id
+                        if changed is not None:
+                            last_state_id = state_id
                         if art.t0 is not None:
                             print(f"art swap painted in "
                                   f"{(time.monotonic() - art.t0) * 1000:.0f}ms "
@@ -2345,6 +2368,7 @@ class _BackgroundFetch:
 
 
 _ART_CACHE = 5   # decoded covers kept; the GL renderer lowers it (its GPU copies need the RAM)
+_TEXT_HOLD = 0.8  # s a stream's new title waits for its cover (see the render step)
 
 
 def _trim_cache(cache: dict, limit: int | None = None):
