@@ -32,8 +32,11 @@ RestartSec=5
 # never freezes the panel for systemd's 90s default.
 TimeoutStopSec=10
 # Safety on the 512MB Pi: OOM-kill our own process (-> restart) rather than a
-# random victim. Resident is ~50-80MB, so this is generous headroom.
-MemoryMax=256M
+# random victim. Resident is ~200-230MB at cover_px 1536 (2048x1536 canvas),
+# peaks ~270MB while a backdrop is built. Needs the memory cgroup: Pi firmware
+# adds cgroup_disable=memory, so cmdline.txt ends with cgroup_enable=memory
+# cgroup_memory=1. Keep this below ~295MB, where the global OOM killer fires.
+MemoryMax=280M
 
 [Install]
 WantedBy=multi-user.target

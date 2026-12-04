@@ -930,9 +930,35 @@ class Display:
         # framebuffer mode.) We fetch the artwork at its native aspect ratio
         # (cover_NxN_o.png), so it is shown whole, scaled to fit a 1:1 square zone;
         # the blurred/saturated backdrop (see _background) shows through any margin.
-        surf = pygame.Surface(img.get_size())
+        # LMS serves its resized PNGs as RGBA although covers are opaque, and
+        # blending per-pixel alpha onto the black surface is slow (~270ms for
+        # 1500px on the Pi). Where every pixel is opaque the blend IS a copy,
+        # so switch blending off; real transparency (station logos) still
+        # blends onto black as before.
+        w, h = img.get_size()
+        if self._fully_opaque(img):
+            img.set_alpha(None)
+        surf = pygame.Surface((w, h))
         surf.blit(img, (0, 0))
         return surf
+
+    def _fully_opaque(self, img):
+        """True when `img` has an alpha channel and every pixel's alpha is
+        255. One C pass of PIL's getextrema over the pixel buffer, mapped in
+        place (a pygame mask scan took ~130ms per 1500px cover on the Pi)."""
+        amask = img.get_masks()[3]
+        w, h = img.get_size()
+        if (not amask or img.get_bitsize() != 32 or img.get_pitch() != w * 4
+                or amask not in (0xFF, 0xFF00, 0xFF0000, 0xFF000000)):
+            return False
+        from PIL import Image
+        k = {0xFF: 0, 0xFF00: 1, 0xFF0000: 2, 0xFF000000: 3}[amask]
+        if sys.byteorder == "big":
+            k = 3 - k
+        # "RGBA" only names the 4 bytes of a pixel; band k is the alpha byte.
+        with memoryview(img.get_view("0")) as buf:
+            ext = Image.frombuffer("RGBA", (w, h), buf, "raw", "RGBA", 0, 1).getextrema()
+        return ext[k][0] == 255
 
     def _scaled_cover(self, cover):
         pygame = self.pygame
@@ -969,18 +995,56 @@ class Display:
         the Rec.709 grayscale image — which PIL's Image.blend computes at C
         speed, extrapolating and clipping for s > 1, at full resolution.
         (PIL replaced numpy here: dropping numpy cuts ~4s of cold-boot import
-        on the Pi's SD card; PIL imports in well under a second.)"""
+        on the Pi's SD card; PIL imports in well under a second.)
+        Runs in bands of rows: the op is per-pixel, so the result is the
+        same, but the PIL intermediates (source, luma, merge, blend, bytes)
+        exist for one band at a time: ~17MB peak instead of ~44MB over the
+        whole 1536x2048 canvas, on a 416MB Pi with no swap."""
         from PIL import Image
         pygame = self.pygame
         w, h = surf.get_size()
-        img = Image.frombytes("RGB", (w, h), pygame.image.tostring(surf, "RGB"))
-        gray = img.convert("L", (0.213, 0.715, 0.072, 0))
-        out = Image.blend(Image.merge("RGB", (gray, gray, gray)), img, s)
-        return pygame.image.fromstring(out.tobytes(), (w, h), "RGB")
+        out = pygame.Surface((w, h), 0, 24)
+        band = 256
+        # Fast path, same pixels: read the 32-bit XRGB rows straight out of
+        # the source's (parent's) pixel buffer and write the 24-bit result
+        # straight into `out` — no tostring/fromstring/blit round trip per
+        # band (~30% of this function). Other layouts take the loop below.
+        par = surf.get_abs_parent()
+        ox, oy = surf.get_abs_offset()
+        sp, op = par.get_pitch(), out.get_pitch()
+        if (par.get_bitsize() == 32 and sp == par.get_width() * 4
+                and par.get_masks()[:3] == (0xFF0000, 0xFF00, 0xFF)
+                and out.get_masks()[:3] == (0xFF0000, 0xFF00, 0xFF)
+                and op == w * 3):
+            with memoryview(par.get_view("0")) as src, \
+                    memoryview(out.get_view("0")) as dst:
+                for y in range(0, h, band):
+                    bh = min(band, h - y)
+                    a = (oy + y) * sp + ox * 4
+                    # bytes(): Pillow 9's decoders take only immutable buffers
+                    img = Image.frombytes(
+                        "RGB", (w, bh), bytes(src[a:a + (bh - 1) * sp + w * 4]),
+                        "raw", "BGRX", sp, 1)
+                    gray = img.convert("L", (0.213, 0.715, 0.072, 0))
+                    sat = Image.blend(Image.merge("RGB", (gray, gray, gray)),
+                                      img, s)
+                    dst[y * op:(y + bh) * op] = sat.tobytes("raw", "BGR")
+            return out
+        for y in range(0, h, band):
+            bh = min(band, h - y)
+            part = pygame.image.tostring(surf.subsurface((0, y, w, bh)), "RGB")
+            img = Image.frombytes("RGB", (w, bh), part)
+            gray = img.convert("L", (0.213, 0.715, 0.072, 0))
+            sat = Image.blend(Image.merge("RGB", (gray, gray, gray)), img, s)
+            out.blit(pygame.image.fromstring(sat.tobytes(), (w, bh), "RGB"),
+                     (0, y))
+        return out
 
     def _crop_fill(self, src, w, h):
         """Scale `src` to COVER (w, h) keeping aspect (crop the overflow), anchored
-        centre-x / top — i.e. CSS `background-size:cover; position:center top`."""
+        centre-x / top — i.e. CSS `background-size:cover; position:center top`.
+        Returns a subsurface view of the scaled image (no full-canvas copy):
+        the only caller just reads it."""
         ss = self.pygame.transform.smoothscale
         iw, ih = src.get_size()
         if iw == 0 or ih == 0:
@@ -988,14 +1052,18 @@ class Display:
         s = max(w / iw, h / ih)
         sw, sh = max(1, round(iw * s)), max(1, round(ih * s))
         scaled = ss(src, (sw, sh))
-        return scaled.subsurface(((sw - w) // 2, 0, w, h)).copy()
+        return scaled.subsurface(((sw - w) // 2, 0, w, h))
 
     def _blur_up(self, thumb, w, h):
         """Upscale a tiny thumbnail to (w, h) in repeated ×2 bilinear steps — a
         cheap gaussian-like blur (compounding interpolation avoids blocky facets).
-        The thumbnail's size sets the effective blur radius."""
+        The thumbnail's size sets the effective blur radius.
+        Steps run on a 32-bit copy: on 24-bit surfaces smoothscale allocates
+        32-bit twins of both ends, which put the last step (to ~2074x2765)
+        at ~65MB of transient memory instead of ~44MB. Same pixels."""
         ss = self.pygame.transform.smoothscale
-        out = thumb
+        out = self.pygame.Surface(thumb.get_size(), 0, 32)
+        out.blit(thumb, (0, 0))
         bw, bh = thumb.get_width() * 2, thumb.get_height() * 2
         while bw < w or bh < h:
             out = ss(out, (min(bw, w), min(bh, h)))
@@ -1043,18 +1111,25 @@ class Display:
         # saturate(3) FIRST, full res (preserves chroma through the blur average),
         # THEN blur = downscale to the lms-ratio thumbnail and upscale back.
         sat = self._saturate(base, self._BG_SAT)
+        del base   # full-canvas intermediates: free each as soon as it's used
         tw = max(6, round(self._LMS_VIEWPORT_W / self._LMS_FILTER_PX))
         th = max(6, round(tw * ch / cw))
         thumb = pygame.transform.smoothscale(sat, (tw, th))
+        del sat
         zw, zh = round(cw * self._BG_ZOOM), round(ch * self._BG_ZOOM)
-        bg = self._blur_up(thumb, zw, zh)
-        bg = bg.subsurface(((zw - cw) // 2, (zh - ch) // 2, cw, ch)).copy()  # scale(1.35)
+        big = self._blur_up(thumb, zw, zh)
+        bg = pygame.Surface((cw, ch), 0, 24)     # cached: keep it 24-bit
+        x0, y0 = (zw - cw) // 2, (zh - ch) // 2   # scale(1.35) = centre crop
+        bg.blit(big, (0, 0), (x0, y0, cw, ch))
+        del big
         # Uniform 0.8 blend toward dark grey (their inset box-shadow) — mutes the
-        # oversaturation to lms's hue without going fully grey.
-        veil = pygame.Surface((cw, ch))
+        # oversaturation to lms's hue without going fully grey. Blitted as a
+        # band per 256 rows (same pixels) instead of one full-canvas veil.
+        veil = pygame.Surface((cw, 256))
         veil.fill(self._BG_TINT)
         veil.set_alpha(self._BG_TINT_ALPHA)
-        bg.blit(veil, (0, 0))
+        for y in range(0, ch, 256):
+            bg.blit(veil, (0, y))
         # Cap 5: current + prefetched next + the fast->hires upgrade pair on a
         # cold skip + slack for the transient double key-change LMS emits
         # while a track loads (placeholder art first) — too few slots churn
@@ -1070,6 +1145,18 @@ class Display:
         render at the actual song change is a pure cache hit."""
         if self.cfg.background != "black":
             self._background(cover)
+
+    def adopt_background(self, old, new):
+        """Re-key `old`'s cached backdrop to `new` (same art, sharper): the
+        backdrop is a ~19x25 thumbnail blurred up, so one built from the
+        fast 640px cover is within 3/255 of the hi-res one's (measured,
+        mean <0.5) — reusing it skips a full recompute. False = not cached."""
+        cache = getattr(self, "_bg_cache", None)
+        hit = cache.pop(id(old), None) if cache else None
+        if hit is None or hit[0] is not old:
+            return False
+        cache[id(new)] = (new, hit[1])
+        return True
 
     def drop_background(self, cover):
         """Evict a superseded cover's cached backdrop (e.g. the fast 640px
@@ -1195,7 +1282,7 @@ class Display:
                     ov = ov.copy()
                     ov.fill((255, 255, 255, text_alpha),
                             special_flags=self.pygame.BLEND_RGBA_MULT)
-                screen.blit(ov, (0, 0))
+                screen.blit(ov, (0, self._ov_y))
         if np.mode == "pause":
             self._draw_pause(screen)
 
@@ -1232,10 +1319,21 @@ class Display:
     # must be rotated 90° clockwise (-90) back to the fb's fixed landscape.
     _ROT_ANGLE = {0: 0, 90: -90, 180: 180, 270: 90}
 
+    # The same rotations as PIL transposes (both counterclockwise-positive).
+    _PIL_ROT = {90: "ROTATE_90", -90: "ROTATE_270", 180: "ROTATE_180"}
+
     def _blit_to_fb(self):
         pygame = self.pygame
         surf = self.screen
         angle = self._ROT_ANGLE[self.rot]
+        if angle and getattr(self, "_pil_present_ok", True):
+            try:
+                if self._present_pil(surf, angle):
+                    return
+            except Exception as exc:  # noqa: BLE001  (fall back for good)
+                self._pil_present_ok = False
+                print(f"[warn] PIL present failed, using pygame rotate: {exc}",
+                      flush=True)
         if angle:
             surf = pygame.transform.rotate(surf, angle)   # (cw,ch) -> (w,h)
         # Persistent surface whose pixel layout IS the firmware fb's 32-bit
@@ -1243,20 +1341,59 @@ class Display:
         # and its raw buffer copies to the fb without any per-byte shuffling.
         # (pygame 2.1.2 has no BGR* tostring format, hence this route; it also
         # replaced the old numpy pack — dropping numpy cuts ~4s of cold boot.)
-        fbs = getattr(self, "_fbsurf", None)
-        if fbs is None:
-            fbs = self._fbsurf = pygame.Surface(
-                (self.w, self.h), 0, 32, (0xFF0000, 0xFF00, 0xFF, 0))
-        fbs.blit(surf, (0, 0))
-        buf = bytes(fbs.get_view("0"))
+        # The canvas is normally in that layout already (pygame's default
+        # 32-bit surface); then its rotated copy goes to the fb as is, and the
+        # extra full-frame blit + the persistent 12.6MB surface are skipped.
+        if (surf.get_size() == (self.w, self.h) and surf.get_bitsize() == 32
+                and surf.get_masks()[:3] == (0xFF0000, 0xFF00, 0xFF)
+                and surf.get_pitch() == self.w * 4):
+            fbs = surf
+        else:
+            fbs = getattr(self, "_fbsurf", None)
+            if fbs is None:
+                fbs = self._fbsurf = pygame.Surface(
+                    (self.w, self.h), 0, 32, (0xFF0000, 0xFF00, 0xFF, 0))
+            fbs.blit(surf, (0, 0))
         pitch = fbs.get_pitch()
         row = self.w * 4
-        if self.stride == pitch:
-            self._fb[:len(buf)] = buf
-        else:
-            for y in range(self.h):
-                off = y * self.stride
-                self._fb[off:off + row] = buf[y * pitch:y * pitch + row]
+        # Copy straight out of the surface's pixel buffer: a bytes() snapshot
+        # here allocated (and freed) one more full frame per present. The
+        # `with` releases the view, which unlocks the surface again.
+        with memoryview(fbs.get_view("0")) as buf:
+            if self.stride == pitch:
+                self._fb[:len(buf)] = buf
+            else:
+                for y in range(self.h):
+                    off = y * self.stride
+                    self._fb[off:off + row] = buf[y * pitch:y * pitch + row]
+
+    def _present_pil(self, surf, angle):
+        """Rotate the canvas with PIL and paste the result straight into the
+        mapped fb. PIL's transpose works in cache-sized blocks (pygame's
+        rotate walks the source column-wise, which is slow on the Pi's small
+        caches), and the paste writes the fb in place: no rotated pygame
+        surface, no extra full-frame copy. Same bytes as the pygame route.
+        Only for the plain layout (32-bit XRGB canvas, unpadded fb rows);
+        returns False for anything else."""
+        cw, ch = surf.get_size()
+        out_size = (ch, cw) if angle in (90, -90) else (cw, ch)
+        if (out_size != (self.w, self.h) or self.stride != self.w * 4
+                or surf.get_bitsize() != 32 or surf.get_pitch() != cw * 4
+                or surf.get_masks()[:3] != (0xFF0000, 0xFF00, 0xFF)):
+            return False
+        from PIL import Image
+        tr = getattr(Image, "Transpose", Image)
+        # "RGBX" only names a 4-byte pixel here: transpose and paste move
+        # whole pixels, so the fb's B,G,R,X byte order passes through as is.
+        with memoryview(surf.get_view("0")) as buf:
+            src = Image.frombuffer("RGBX", (cw, ch), buf, "raw", "RGBX", 0, 1)
+            out = src.transpose(getattr(tr, self._PIL_ROT[angle]))
+            del src
+        dst = Image.frombuffer("RGBX", (self.w, self.h), self._fb,
+                               "raw", "RGBX", 0, 1)
+        dst.readonly = 0    # a mapped image: paste writes through to the fb
+        dst.paste(out)
+        return True
 
     def _wrap(self, font, text, max_w):
         """Greedy word-wrap `text` to fit `max_w` px, never splitting a word.
@@ -1353,9 +1490,12 @@ class Display:
         return rendered, pad
 
     def _text_overlay(self, np: NowPlaying):
-        """Build (and cache per track) a full-screen SRCALPHA overlay holding
+        """Build (and cache per track) a full-width SRCALPHA overlay holding
         the scrim + artist/title text, so render() can fade it in/out by
-        scaling the overlay's alpha."""
+        scaling the overlay's alpha. It spans only the rows that can hold
+        text (from self._ov_y down): the rest of a full-canvas overlay was
+        fully transparent, so the frame is the same, and the per-frame alpha
+        blit and the buffer shrink to about a quarter."""
         key = (np.title, np.artist, np.album, np.station, self.cfg.show_album)
         if getattr(self, "_ov_key", None) == key:
             return self._ov_surf
@@ -1380,28 +1520,31 @@ class Display:
             return None
         total_h = sum(fg.get_height() for fg, _ in rendered) + pad * (len(rendered) - 1)
 
-        ov = pygame.Surface((self.cw, self.ch), pygame.SRCALPHA)
         if self._info_h > 0:
             # Stacked layout: text centred within the band below the cover. The
             # max() keeps it from ever rising over the cover even if it's tall.
+            top = max(0, band_top)
             y = max(band_top, band_top + (self.ch - band_top - total_h) // 2)
         else:
-            # Centered (landscape) layout: gradient scrim + text along the bottom.
             scrim_h = total_h + pad * 3
+            top = max(0, self.ch - scrim_h)
+            y = self.ch - total_h - pad
+        ov = pygame.Surface((self.cw, max(1, self.ch - top)), pygame.SRCALPHA)
+        if self._info_h <= 0:
+            # Centered (landscape) layout: gradient scrim + text along the bottom.
             scrim = pygame.Surface((self.cw, scrim_h), pygame.SRCALPHA)
             for sy in range(scrim_h):
                 a = int(170 * (sy / scrim_h))
                 pygame.draw.line(scrim, (0, 0, 0, a), (0, sy), (self.cw, sy))
-            ov.blit(scrim, (0, self.ch - scrim_h))
-            y = self.ch - total_h - pad
+            ov.blit(scrim, (0, self.ch - scrim_h - top))
 
         for fg, shadow in rendered:
             x = (self.cw - fg.get_width()) // 2
-            ov.blit(shadow, (x + 2, y + 2))
-            ov.blit(fg, (x, y))
+            ov.blit(shadow, (x + 2, y + 2 - top))
+            ov.blit(fg, (x, y - top))
             y += fg.get_height() + pad
 
-        self._ov_key, self._ov_surf = key, ov
+        self._ov_key, self._ov_surf, self._ov_y = key, ov, top
         return ov
 
     # -- blanking ---------------------------------------------------------- #
@@ -1563,7 +1706,27 @@ def _next_wake(cfg, now, heartbeat_at, idle_since, power_off_since,
     return max(0.02, wake)
 
 
+def _pin_mmap_threshold(nbytes: int = 1 << 20):
+    """Give every malloc of >= nbytes its own mmap, so freeing it returns the
+    pages to the kernel at once. glibc's default threshold is dynamic: the
+    first freed big block raises it to that block's size (up to 32MB on
+    64-bit), and from then on every full-canvas surface, PIL image and frame
+    copy (9-23MB each at 2048x1536) is carved out of the brk heap instead.
+    The holes freed frames leave there stay resident and the heap only
+    shrinks from its top, so RSS ratcheted ~50-110MB above the live data and
+    the Pi (416MB, no swap) hit the global OOM killer at ~290MB. Setting the
+    threshold explicitly also turns the dynamic raise off. Best-effort: a
+    non-glibc libc simply keeps its default."""
+    try:
+        import ctypes
+        ctypes.CDLL(None).mallopt(-3, nbytes)   # -3 = M_MMAP_THRESHOLD
+    except (OSError, AttributeError):
+        pass
+
+
 def run(cfg: Config):
+    # Before any frame-sized allocation (see the docstring).
+    _pin_mmap_threshold()
     # SDL only composes an offscreen surface; we copy it to /dev/fb0 ourselves.
     os.environ["SDL_VIDEODRIVER"] = "dummy"
     os.environ.setdefault("SDL_AUDIODRIVER", "dummy")  # we never play audio
@@ -1750,6 +1913,10 @@ def run(cfg: Config):
                                 art.retry_key = None
                                 if not final and np.cover_hires_url:
                                     art.hires_pending = np.cover_key
+                                    # Start the slow hi-res download now: it
+                                    # runs while this pass paints the fast art.
+                                    art.hires_fetch.start(client, np.cover_key,
+                                                          np.cover_hires_url)
                             else:
                                 # Fetch failed — e.g. a stale boot clock (no RTC +
                                 # ro overlay can't persist fake-hwclock) makes the
@@ -1928,12 +2095,14 @@ def run(cfg: Config):
                 # server re-emits the b273 form — the key is normalized
                 # across size classes; keep pending armed for a later 82c1.)
                 t0 = time.monotonic()
-                surf = _fetch_cover(client, display, np.cover_hires_url)
+                surf = _fetch_cover(client, display, np.cover_hires_url,
+                                    art.hires_fetch, np.cover_key)
                 heavy_fired = True
                 if surf is not None:
                     try:
                         old = art.surface
-                        display.prewarm_background(surf)
+                        if old is None or not display.adopt_background(old, surf):
+                            display.prewarm_background(surf)
                         art.cache[np.cover_key] = (surf, True)
                         art.surface = surf
                         if old is not None:
@@ -2048,12 +2217,67 @@ def run(cfg: Config):
         display.quit()
 
 
-def _fetch_cover(client: LMSClient, display: Display, url: str):
+def _fetch_cover(client: LMSClient, display: Display, url: str,
+                 early: "_BackgroundFetch | None" = None, key: str = ""):
+    """Fetch + decode a cover. `early`: a background download already
+    started for `key` (its bytes, or its error, are used instead of a new
+    request); none started for this key = fetch here as usual."""
     try:
-        return display.decode_cover(client.get_bytes(url))
+        data = early.take(key) if early is not None else None
+        if data is None:
+            data = client.get_bytes(url)
+        return display.decode_cover(data)
     except Exception as exc:  # noqa: BLE001  (network or decode failure)
         print(f"[warn] cover fetch/decode failed ({url}): {exc}", flush=True)
         return None
+
+
+class _BackgroundFetch:
+    """One cover download on a worker thread, so the hi-res upgrade's slow
+    LMS fetch (server-side fetch + resize: ~1-1.6s uncached for a Spotify
+    2000px original) overlaps the fast variant's decode + paint instead of
+    starting after it. The bytes are decoded on the main thread, so pygame
+    never runs off it; urllib releases the GIL while it waits. At most one
+    download in flight: a skip burst must not queue resize work on LMS for
+    tracks already gone (the upgrade then fetches synchronously as before).
+    """
+
+    WAIT_MAX = 30.0   # belt: urllib's per-op timeout already bounds it
+
+    def __init__(self):
+        self.key = None        # cover_key of the result not yet taken
+        self._box = None       # {"data": bytes} | {"err": exception}
+        self._flight = None    # threading.Event of the newest download
+
+    def start(self, client: LMSClient, key: str, url: str):
+        if self._flight is not None and not self._flight.is_set():
+            return
+        import threading
+        done, box = threading.Event(), {}
+
+        def run():
+            try:
+                box["data"] = client.get_bytes(url)
+            except Exception as exc:  # noqa: BLE001
+                box["err"] = exc
+            finally:
+                done.set()
+
+        self.key, self._box, self._flight = key, box, done
+        threading.Thread(target=run, name="cover-fetch", daemon=True).start()
+
+    def take(self, key: str):
+        """The downloaded bytes for `key` (waits for the download to end),
+        or None when none was started for it. Re-raises its error."""
+        if key is None or key != self.key:
+            return None
+        box, done = self._box, self._flight
+        self.key = self._box = None
+        if not done.wait(self.WAIT_MAX):
+            raise TimeoutError("background cover fetch still running")
+        if "err" in box:
+            raise box["err"]
+        return box["data"]
 
 
 def _trim_cache(cache: dict, limit: int = 5):
@@ -2092,6 +2316,7 @@ class _TrackArt:
     def __init__(self):
         self.cache = {}      # cover_key -> (decoded surface, final); final
         #                      False = fast 640px cached, upgrade worthwhile
+        self.hires_fetch = _BackgroundFetch()   # early hi-res download
         self.reset()
 
     def reset(self):
