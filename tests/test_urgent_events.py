@@ -47,6 +47,14 @@ class TestUrgent(unittest.TestCase):
         self.check(f"{MAC} playlist pause 1\n", True)
         self.check(f"{MAC} power 0\n", True)
 
+    def test_repeated_newsong_of_current_title_is_not_urgent(self):
+        lst = FakeListener(f"{MAC} playlist jump 4\n{MAC} playlist newsong Foo%20Bar 4\n")
+        try:
+            self.assertFalse(mod._events_urgent(lst, "Foo Bar"))
+            self.assertTrue(mod._events_urgent(lst, "Other"))
+        finally:
+            lst.close()
+
     def test_line_parser(self):
         self.assertTrue(mod._urgent_line(f"{MAC} client disconnect"))
         self.assertFalse(mod._urgent_line(f"{MAC} playlist open spoton://x"))
