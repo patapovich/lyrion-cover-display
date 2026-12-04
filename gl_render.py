@@ -47,6 +47,9 @@ def mem_available_mb():
     return None
 
 
+# A next-track backdrop is computed ahead (prewarm) only above this.
+PREWARM_FLOOR_MB = 80
+
 # Below this, building another GPU entry could push the 512 MB Pi into
 # reclaim / CMA migration stalls (the whole box freezes, ssh included).
 # Exit instead: systemd restarts the service with fresh memory.
@@ -916,6 +919,7 @@ def make_display(base_cls, cfg):
             self.spare = Texture(max(self.w, self.cw), max(self.h, self.ch))
             self._gpu = {}                     # id(cover) -> (cover, bg_tex, cover_tex)
             self._on_screen = None
+            self._pre = None                   # (cover, bg_tex): next track's backdrop, computed ahead
             lut = self._veil_lut()
             self.veil = _bytes_tex(256, 1, bytes(v for x in lut for v in (x, x, x, 255)))
             self._ov_tex = None
@@ -1002,16 +1006,21 @@ def make_display(base_cls, cfg):
                 t1 = _t()
                 x, y, w, h = self._cover_geom(cover)
                 cov = Texture(max(1, w), max(1, h))
-                if self.cfg.background == "black":
+                pre = self._pre
+                if pre is not None and pre[0] is cover:
+                    bg, self._pre = pre[1], None    # computed ahead during playback
                     self._scale_into(src, cov, w, h)
+                    t2 = t3 = _t()
+                elif self.cfg.background == "black":
+                    self._scale_into(src, cov, w, h)
+                    t2 = t3 = _t()
                 else:
                     bg = Texture(self.cw, self.ch)
                     pipe.scratch = [src, bg]        # bg is free until the backdrop lands in it
                     pipe.smoothscale(src, w, h, out=cov)
-                t2 = _t()
-                if bg is not None:
+                    t2 = _t()
                     self._gpu_background(src, bg)
-                t3 = _t()
+                    t3 = _t()
             except BaseException:
                 for t in (bg, cov):
                     if t is not None:
@@ -1097,9 +1106,43 @@ def make_display(base_cls, cfg):
                 pipe.lut3(big, self.veil, out)
 
         def prewarm_background(self, cover):
-            """No GPU entry ahead of time: the Pi has 512 MB for everything,
-            and one entry (22 MB) is built in ~0.5 s when the cover is shown."""
-            return
+            """The next track's backdrop (the 0.4 s part of an entry) on the
+            GPU ahead of time, in one slot (12.6 MB), when memory allows; the
+            swap then only scales the cover. The full entry (22 MB) would be
+            too much next to the one on screen on this 512 MB Pi."""
+            if cover is None or self.cfg.background == "black":
+                return
+            self._gl()
+            if self._pre is not None and self._pre[0] is cover:
+                return
+            e = self._gpu.get(id(cover))
+            if e is not None and e[0] is cover:
+                return
+            self._drop_pre()
+            avail = mem_available_mb()
+            if avail is not None and avail < PREWARM_FLOOR_MB:
+                _log(f"prewarm skipped: {avail} MB available")
+                return
+            t0 = _t()
+            src = self._upload_cover(cover)
+            bg = None
+            try:
+                bg = Texture(self.cw, self.ch)
+                self._gpu_background(src, bg)
+            except BaseException:
+                if bg is not None:
+                    bg.delete()
+                raise
+            finally:
+                self._release(src)
+            self._pre = (cover, bg)
+            _log(f"prewarm backdrop {cover.get_width()}x{cover.get_height()}: "
+                 f"{(_t() - t0) * 1000:.0f} ms")
+
+        def _drop_pre(self):
+            if getattr(self, "_pre", None) is not None:
+                self._pre[1].delete()
+                self._pre = None
 
         def adopt_background(self, old, new):
             e = self._gpu.get(id(old))
@@ -1124,6 +1167,8 @@ def make_display(base_cls, cfg):
             return True
 
         def drop_background(self, cover):
+            if self._gl_ready and self._pre is not None and self._pre[0] is cover:
+                self._drop_pre()
             e = self._gpu.get(id(cover)) if self._gl_ready else None
             if e is not None and e[0] is cover:
                 del self._gpu[id(cover)]
