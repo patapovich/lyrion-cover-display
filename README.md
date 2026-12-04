@@ -15,7 +15,7 @@ framebuffer** (`/dev/fb0`), light enough for a **Raspberry Pi 3 A+ (512MB)**.
   art is blur-filled (no black bars).
 - **Multi-player:** track several players by priority, show one at a time.
 - **Event-driven:** updates push from the LMS CLI (port 9090), polling fallback.
-- **Powers HDMI off when idle** (`vcgencmd`), wakes on play.
+- **Powers HDMI off when idle** (`vcgencmd`, or DPMS with KMS), wakes on play.
 - **Hi-res Spotify covers:** Spotify's CDN serves the same album art at 2000px
   under a different URL prefix. The display derives that URL itself (works
   with stock Spotty and Spot On, including albums imported into the LMS
@@ -34,6 +34,14 @@ framebuffer** (`/dev/fb0`), light enough for a **Raspberry Pi 3 A+ (512MB)**.
   its web app and may stop working at any time.*
 - **Crossfade upgrades:** when a sharper cover replaces art already on
   screen, it blends in (`upgrade_fade_seconds`) instead of cutting.
+- **GPU renderer (optional, `renderer = gl`):** the same pixels, composed on
+  the Pi's GPU (OpenGL ES 2): every step of the CPU path — pygame's
+  smoothscale, PIL's saturate, the alpha blits — is reproduced exactly, checked
+  byte for byte against the framebuffer renderer. Track, cover and play/pause
+  changes crossfade (`track_fade_seconds`), done by the display hardware (an
+  overlay plane's alpha, one eased step per refresh); within an album only the
+  text changes. Falls back to the framebuffer renderer if the GPU path cannot
+  start.
 - **Script-aware text:** per-line font fallback to FreeSerif for scripts
   DejaVu lacks (e.g. Ethiopic artist names from radio metadata).
 
@@ -91,16 +99,27 @@ RUN_LIVE=1 python3 -m unittest discover -s tests   # + live aggregator queries
 
 ## Notes
 
-- **Hardware:** Pi 3 A+ + HDMI panel (via an RTD2556VD scaler, no frame buffer).
-  The Pi feeds the panel-native 2048×1536 at 54.8 Hz / 180 MHz (`config.txt`
-  `hdmi_timings`, `hdmi_pixel_freq_limit`, 2048×1536 framebuffer, `gpu_mem=64`
-  with the full `start.elf`; the cut-down `start_cd.elf` only works with
-  `gpu_mem=16`, and a 2048×1536×32 framebuffer does not fit there). The scaler
-  only accepts a panel line rate of about 82–101 kHz (DCLK 190–220 MHz), so a
-  native mode needs ≥ ~175 MHz whatever the refresh; 205 MHz (60 Hz) was unstable
-  on the Pi 3. vc4 KMS is left off so the firmware framebuffer persists from
-  power-on (no signal drop at boot). The boot splash must be generated for the
-  same framebuffer size: `python3 tools/gen_splash.py --fb 2048x1536`.
+- **Hardware:** Pi 3 A+ (512 MB) + HDMI panel (via an RTD2556VD scaler, no
+  frame buffer). The Pi feeds the panel-native 2048×1536 at 30 Hz from
+  power-on (`config.txt` `hdmi_timings`, `hdmi_pixel_freq_limit`). The boot
+  splash must be generated for the same framebuffer size:
+  `python3 tools/gen_splash.py --fb 2048x1536`.
+- **Framebuffer renderer (`renderer = fb`):** firmware framebuffer 2048×1536×32,
+  `gpu_mem=64` with the full `start.elf` (a 2048×1536×32 framebuffer does not
+  fit the cut-down `start_cd.elf`, which only works with `gpu_mem=16`); vc4 KMS
+  stays off so the framebuffer persists from power-on.
+- **GPU renderer (`renderer = gl`):** `dtoverlay=vc4-fkms-v3d,cma-192` (firmware
+  KMS: the firmware keeps the display, so there is no mode change and no flash
+  at boot; full KMS re-sets the mode when vc4 loads), `gpu_mem=16` with
+  `start_file=start_cd.elf` / `fixup_file=fixup_cd.dat` (464 MB for Linux),
+  `framebuffer_depth=16` (native size from power-on; the 32 bpp splash waits
+  for the KMS framebuffer), `video=HDMI-A-1:2048x1536MR-32@30e` in
+  `cmdline.txt`, packages `libegl1 libgles2 libegl-mesa0 libgl1-mesa-dri`, and
+  `hdmi_*_cmd = …/scripts/hdmi_power.py off|on|query`. GPU memory is tight on
+  512 MB (~130 MB: three window buffers, two canvases, one cover's backdrop,
+  the overlay buffer); the renderer keeps one cover on the GPU and exits for a
+  restart if available memory falls below 40 MB. `LCD_GL_DEBUG=1` logs timings
+  and memory.
   Converter (PCB800869 / RTD2556VD) notes and DDC tools live in the separate
   https://github.com/patapovich/pcb800869-rtd2556vd repository.
 - **Production hardening:** read-only root overlay (writes vanish on reboot, so a

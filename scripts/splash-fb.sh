@@ -24,7 +24,11 @@ done
 # writes only tear, so we do not loop.
 i=0
 while [ "$i" -lt 100 ]; do
-    if [ "$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)" = "$SIZE" ]; then
+    # Size AND depth: under vc4 KMS the firmware's early boot framebuffer is
+    # native size at 16 bpp (gpu_mem=16); the splash is 32 bpp and waits for
+    # the KMS framebuffer (video=...-32) to take over.
+    if [ "$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)" = "$SIZE" ] \
+       && [ "$(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)" = 32 ]; then
         cat "$RAW" > /dev/fb0 2>/dev/null || true
         break
     fi

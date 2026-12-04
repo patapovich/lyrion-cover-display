@@ -94,6 +94,8 @@ DEFAULTS = {
     "radio_cover_match_threshold": "16",  # max dHash distance (0-64) vs station art; higher = laxer
     "radio_cover_loose_match": "true",  # also accept punctuation variants + decorated editions (Deluxe/Single/Remastered…) — ONLY when the station's own per-song art visually confirms them
     "upgrade_fade_seconds": "0.4",  # crossfade when a sharper cover replaces art already on screen (hi-res upgrade, radio cover); 0 = hard cut
+    "renderer": "fb",              # fb = CPU frames into the framebuffer; gl = GPU (vc4 KMS + GLES2, same pixels, faster), falls back to fb
+    "track_fade_seconds": "0.25",  # gl only: crossfade on a track / cover / play-pause change (same cover: only the text changes); 0 = cut
 }
 
 
@@ -133,6 +135,8 @@ class Config:
     radio_cover_match_threshold: int
     radio_cover_loose_match: bool
     upgrade_fade_seconds: float
+    renderer: str = "fb"
+    track_fade_seconds: float = 0.25
 
     @property
     def base_url(self) -> str:
@@ -167,6 +171,10 @@ def load_config(path: str | None) -> Config:
             print(f"[warn] background '{background}' invalid; using 'blur'.",
                   flush=True)
             background = "blur"
+        renderer = s.get("renderer", "fb").strip().lower()
+        if renderer not in ("fb", "gl"):
+            print(f"[warn] renderer '{renderer}' invalid; using 'fb'.", flush=True)
+            renderer = "fb"
         country = s.get("radio_cover_country", "de").strip().lower()
         if not (len(country) == 2 and country.isascii() and country.isalpha()):
             print(f"[warn] radio_cover_country '{country}' invalid; using 'de'.",
@@ -218,6 +226,8 @@ def load_config(path: str | None) -> Config:
             radio_cover_loose_match=s.getboolean("radio_cover_loose_match"),
             upgrade_fade_seconds=max(
                 0.0, min(2.0, s.getfloat("upgrade_fade_seconds"))),
+            renderer=renderer,
+            track_fade_seconds=max(0.0, min(2.0, s.getfloat("track_fade_seconds"))),
         )
     except ValueError as exc:
         sys.exit(f"Invalid value in config.ini: {exc}")
@@ -745,7 +755,7 @@ class Display:
         # panel keeps showing it (the boot splash drew the same image earlier)
         # until the app has a real state to show.
         self.status_screen("loading…")
-        print(f"Renderer: fb @ {self.w}x{self.h}x{self.bpp} "
+        print(f"Renderer: {getattr(self, 'RENDERER', 'fb')} @ {self.w}x{self.h}x{self.bpp} "
               f"(canvas {self.cw}x{self.ch}, rotate {self.rot})", flush=True)
 
     def _open_framebuffer(self, dev="/dev/fb0"):
@@ -1586,9 +1596,12 @@ class HdmiPower:
     so the main loop can call it every frame. Failures are logged and non-fatal.
     """
 
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, display=None):
         self.on_cmd = cfg.hdmi_on_cmd
         self.off_cmd = cfg.hdmi_off_cmd
+        # The GL renderer owns the display (DRM master): it switches the
+        # output itself (DPMS); the fbdev blank / vcgencmd cannot reach it.
+        self._direct = getattr(display, "hdmi_power_set", None)
         self.on = self._query(cfg.hdmi_query_cmd)
 
     def _query(self, cmd: str) -> bool:
@@ -1614,6 +1627,13 @@ class HdmiPower:
         self.on = want_on         # flip first so a failed cmd isn't retried in a spin
         if not cmd:
             return                # empty cmd = user disabled this direction
+        if self._direct is not None:
+            try:
+                if self._direct(want_on):
+                    return
+            except OSError as exc:
+                print(f"[warn] HDMI {'on' if want_on else 'off'} (DPMS) failed: "
+                      f"{exc}", flush=True)
         try:
             subprocess.run(shlex.split(cmd), timeout=5,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1724,11 +1744,34 @@ def _pin_mmap_threshold(nbytes: int = 1 << 20):
         pass
 
 
+def _make_display(cfg: Config):
+    """The configured renderer; GL falls back to the framebuffer renderer
+    when the GPU path cannot start (no KMS, libraries missing, …)."""
+    if cfg.renderer == "gl":
+        try:
+            import gl_render
+            display = gl_render.make_display(Display, cfg)
+            global _ART_CACHE
+            _ART_CACHE = 3
+            return display
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] GL renderer unavailable ({exc}); using the framebuffer",
+                  flush=True)
+            try:
+                import pygame
+                pygame.display.quit()
+            except Exception:  # noqa: BLE001
+                pass
+            os.environ["SDL_VIDEODRIVER"] = "dummy"
+    return Display(cfg)
+
+
 def run(cfg: Config):
     # Before any frame-sized allocation (see the docstring).
     _pin_mmap_threshold()
-    # SDL only composes an offscreen surface; we copy it to /dev/fb0 ourselves.
-    os.environ["SDL_VIDEODRIVER"] = "dummy"
+    # fb: SDL only composes an offscreen surface; we copy it to /dev/fb0
+    # ourselves. gl: SDL's kmsdrm driver gives the GLES context (gl_render).
+    os.environ["SDL_VIDEODRIVER"] = "kmsdrm" if cfg.renderer == "gl" else "dummy"
     os.environ.setdefault("SDL_AUDIODRIVER", "dummy")  # we never play audio
     os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"     # no import banner
 
@@ -1739,8 +1782,8 @@ def run(cfg: Config):
     signal.signal(signal.SIGTERM, _on_term)
 
     client = LMSClient(cfg)
-    display = Display(cfg)     # shows the "loading…" status immediately
-    hdmi = HdmiPower(cfg)      # firmware already has HDMI up; tracks on/off
+    display = _make_display(cfg)   # shows the "loading…" status immediately
+    hdmi = HdmiPower(cfg, display)   # HDMI is already up; tracks on/off
     listener = EventListener(cfg)
     listener.connect()         # best-effort; falls back to polling if it fails
 
@@ -2044,7 +2087,23 @@ def run(cfg: Config):
                         # A radio-song cover out-ranks the station art. Song
                         # changes repaint via last_track; the mid-track swap-in
                         # renders inline from the heavy slot below.
-                        display.render(radio.surface or art.surface, np, alpha)
+                        cover_now = radio.surface or art.surface
+                        # A renderer that blends at the display's frame rate
+                        # (gl) crossfades a new track / cover / play-pause
+                        # state; a text-only step (overlay fade) is a plain
+                        # frame. Same cover: old and new frames match outside
+                        # the text, so only the text visibly changes.
+                        changed = (last_state_id is None
+                                   or last_state_id[0] != state
+                                   or last_state_id[1] != art.last_key
+                                   or last_state_id[3] != last_track)
+                        if (changed and getattr(display, "SMOOTH", False)
+                                and cfg.track_fade_seconds > 0 and not display.blanked):
+                            # No abort on queued events: the track change itself
+                            # queues several, and the fade is short.
+                            display.crossfade(cover_now, np, alpha, cfg.track_fade_seconds)
+                        else:
+                            display.render(cover_now, np, alpha)
                         last_state_id = state_id
                         if art.t0 is not None:
                             print(f"art swap painted in "
@@ -2280,12 +2339,17 @@ class _BackgroundFetch:
         return box["data"]
 
 
-def _trim_cache(cache: dict, limit: int = 5):
+_ART_CACHE = 5   # decoded covers kept; the GL renderer lowers it (its GPU copies need the RAM)
+
+
+def _trim_cache(cache: dict, limit: int | None = None):
     # 5 × ~5.5MB surfaces (everything is 1200px-class now that hi-res upgrades
     # replace the 640s) keeps steady-state RSS comfortably under MemoryMax.
     # FIFO by INSERTION: re-storing an existing key (the hi-res upgrade does
     # this) keeps its original position, so upgraded entries age from their
     # first insert — intentional; do not assume re-store refreshes recency.
+    if limit is None:
+        limit = _ART_CACHE
     while len(cache) > limit:
         cache.pop(next(iter(cache)))
 

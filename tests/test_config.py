@@ -54,6 +54,16 @@ class TestLoadConfig(unittest.TestCase):
         self.assertAlmostEqual(load("upgrade_fade_seconds = -1\n")
                                .upgrade_fade_seconds, 0.0)
 
+    def test_renderer(self):
+        self.assertEqual(load().renderer, "fb")
+        self.assertEqual(load("renderer = GL\n").renderer, "gl")
+        self.assertEqual(load("renderer = vulkan\n").renderer, "fb")
+
+    def test_track_fade(self):
+        self.assertAlmostEqual(load().track_fade_seconds, 0.25)
+        self.assertAlmostEqual(load("track_fade_seconds = 5\n").track_fade_seconds, 2.0)
+        self.assertAlmostEqual(load("track_fade_seconds = -1\n").track_fade_seconds, 0.0)
+
     def test_timeout_floor(self):
         self.assertGreaterEqual(load("radio_cover_timeout = 0.1\n")
                                 .radio_cover_timeout, 1.0)
