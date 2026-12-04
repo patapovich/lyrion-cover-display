@@ -2259,7 +2259,10 @@ def run(cfg: Config):
                                           cfg.upgrade_fade_seconds,
                                           abort_check=lambda:
                                           _events_pending(listener))
-                        last_state_id = None   # next pass re-derives identity
+                        # The fade ended on exactly the frame the render step
+                        # would draw now: mark it drawn (a forced redraw was
+                        # a second, invisible 0.4 s fade with the gl renderer).
+                        last_state_id = (state, art.last_key, alpha, last_track)
                         print(f"art hires upgrade painted in "
                               f"{(time.monotonic() - t0) * 1000:.0f}ms",
                               flush=True)
@@ -2287,7 +2290,11 @@ def run(cfg: Config):
                                         show_secs, fade),
                     abort_fn=lambda: _events_pending(listener))
                 if painted:
-                    last_state_id = None   # next pass re-derives identity
+                    # The radio cover is on screen as the render step would
+                    # draw it: mark it drawn (no second, identical fade).
+                    last_state_id = (state, art.last_key,
+                                     _text_alpha(time.monotonic(), text_until,
+                                                 show_secs, fade), last_track)
                 if wake_at is not None:
                     heartbeat_at = min(heartbeat_at, wake_at)
 
