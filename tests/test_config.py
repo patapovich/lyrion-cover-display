@@ -22,8 +22,7 @@ class TestLoadConfig(unittest.TestCase):
         cfg = load()
         self.assertEqual(cfg.radio_cover_country, "de")
         self.assertTrue(cfg.radio_cover_search)
-        self.assertEqual(cfg.radio_cover_sources,
-                         ["applemusic", "tidal", "amazonmusic", "spotify"])
+        self.assertEqual(cfg.radio_cover_sources, ["itunes", "deezer"])
         self.assertFalse(cfg.radio_cover_title_fallback)
         self.assertEqual(cfg.radio_cover_match_threshold, 16)
         self.assertAlmostEqual(cfg.upgrade_fade_seconds, 0.4)
@@ -53,6 +52,11 @@ class TestLoadConfig(unittest.TestCase):
                                .upgrade_fade_seconds, 2.0)
         self.assertAlmostEqual(load("upgrade_fade_seconds = -1\n")
                                .upgrade_fade_seconds, 0.0)
+
+    def test_sources_aliases_and_unknown(self):
+        self.assertEqual(load("radio_cover_sources = deezer, applemusic, tidal\n")
+                         .radio_cover_sources, ["deezer", "itunes"])
+        self.assertFalse(load("radio_cover_sources = tidal\n").radio_cover_search)
 
     def test_renderer(self):
         self.assertEqual(load().renderer, "fb")

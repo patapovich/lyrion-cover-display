@@ -19,6 +19,7 @@ import configparser
 import io
 import json
 import os
+import re
 import select
 import shlex
 import signal
@@ -76,19 +77,17 @@ DEFAULTS = {
     "hdmi_query_cmd": "vcgencmd display_power",   # reads current state (…=0/1)
     "hdmi_off_grace": "10.0",      # secs after player power=0 before HDMI off
     "unreachable_grace": "15.0",   # secs to hold the last frame on a server/wifi blip before showing "connecting…"
-    # Internet radio: look up a high-quality cover for the current song via the
-    # covers.musichoarders.xyz search aggregator; only EXACT artist+album
-    # matches are shown, and a found cover is perceptually compared against the
+    # Internet radio: look up a high-quality cover for the current song in the
+    # public store APIs (iTunes Search, Deezer); only matching artist+album
+    # results are shown, and a found cover is perceptually compared against the
     # station's own per-song art (when it has any) before being adopted.
     "radio_cover_search": "true",
-    "radio_cover_country": "de",   # store country for the search (NOTE: "fi" is rejected upstream)
-    # Preference order = artwork QUALITY, not just resolution: everything is
-    # resized to cover_px by the LMS imageproxy anyway, so the order decides
-    # which ORIGINAL feeds that resize. Apple serves the cleanest originals,
-    # Tidal hosts the label's own upload (origin.jpg), Amazon full-size
-    # scans, Spotify re-encodes its 2000px class. (bugs excluded: variable
-    # quality and its CDN regularly times out through the imageproxy.)
-    "radio_cover_sources": "applemusic, tidal, amazonmusic, spotify",
+    "radio_cover_country": "de",   # iTunes store country for the search
+    # Preference order = artwork QUALITY: everything is resized to cover_px by
+    # the LMS imageproxy, so the order decides which ORIGINAL feeds that
+    # resize. Apple's CDN serves the artwork at the requested size (up to the
+    # original, often 3000 px); Deezer's largest is 1000 px.
+    "radio_cover_sources": "itunes, deezer",
     "radio_cover_title_fallback": "false",  # true = when the stream has no album tag, search the song title as an album name (usually finds the single)
     "radio_cover_timeout": "8.0",  # wall-clock deadline for one search (seconds)
     "radio_cover_match_threshold": "16",  # max dHash distance (0-64) vs station art; higher = laxer
@@ -180,8 +179,14 @@ def load_config(path: str | None) -> Config:
             print(f"[warn] radio_cover_country '{country}' invalid; using 'de'.",
                   flush=True)
             country = "de"
-        radio_sources = [p for p in s.get("radio_cover_sources", "")
-                         .replace(",", " ").split() if p]
+        radio_sources = []
+        for p in s.get("radio_cover_sources", "").replace(",", " ").split():
+            p = _RADIO_ALIASES.get(p.lower(), p.lower())
+            if p not in _RADIO_SOURCES:
+                print(f"[warn] radio_cover_sources: '{p}' is not supported "
+                      f"(use {', '.join(_RADIO_SOURCES)}); ignored.", flush=True)
+            elif p not in radio_sources:
+                radio_sources.append(p)
         radio_search = s.getboolean("radio_cover_search")
         if radio_search and not radio_sources:
             print("[warn] radio_cover_sources is empty; radio cover search "
@@ -2399,30 +2404,16 @@ class _TrackArt:
 
 
 # --------------------------------------------------------------------------- #
-# Radio cover search (covers.musichoarders.xyz)
+# Radio cover search (public store APIs: iTunes Search, Deezer)
 # --------------------------------------------------------------------------- #
-# The site has no public API; these headers mimic its own web app (it rejects
-# plainly-identified clients). Volume here is tiny — at most one ~1KB search
-# per radio song, negative-cached — but the endpoint may still change or block
-# us at any time, so every failure path below degrades to "keep station art".
-_RADIO_SEARCH_URL = "https://covers.musichoarders.xyz/api/search"
-_RADIO_SESSION = os.urandom(16).hex()   # one browser-like session per process
-_RADIO_HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:151.0) "
-                   "Gecko/20100101 Firefox/151.0"),
-    "Accept": "*/*",
-    "Accept-Language": "fi-FI,fi;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Content-Type": "application/json",
-    "Referer": "https://covers.musichoarders.xyz/",
-    "Origin": "https://covers.musichoarders.xyz",
-    "x-session": _RADIO_SESSION,
-    # Both x-page-* headers are part of the bot gate: without them the server
-    # answers "Please do not use the internal API directly."
-    "x-page-referrer": "https://www.google.com/",
-    "x-page-query": "",
-}
-_RADIO_VIDEO_EXT = (".mp4", ".m4v", ".mov", ".webm")
-_RADIO_BYTE_CAP = 256 * 1024   # sanity cap on the JSONL stream
+# Both are documented, keyless JSON APIs. Volume is tiny: at most one search
+# per source per radio song, negative-cached. Every failure path degrades to
+# "keep station art".
+_RADIO_SOURCES = ("itunes", "deezer")
+_RADIO_ALIASES = {"applemusic": "itunes", "apple": "itunes"}
+_RADIO_UA = "lms-cover-display/1.0 (+https://github.com/patapovich/lyrion-cover-display)"
+_RADIO_BYTE_CAP = 512 * 1024   # sanity cap on one JSON answer
+_RADIO_MAX_PER_SOURCE = 10
 
 
 def _radio_ident(cfg: Config, np: "NowPlaying"):
@@ -2520,81 +2511,79 @@ def _radio_tier(artist_q: str, album_q: str, artist_r: str, title_r: str):
     return 2 if title_eq else 3
 
 
-def _radio_cover_search(cfg: Config, artist: str, album: str):
-    """Query the cover aggregator for artist+album. Returns
-    ("ok", [(big_url, source, tier), ...])  matches, best first, max 5,
-    ("nomatch",)   when the search completed without one (definitive),
-    ("error", reason)  on any transport/gate problem (transient).
+def _radio_get_json(url: str, timeout: float):
+    req = urllib.request.Request(url, headers={"User-Agent": _RADIO_UA,
+                                               "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=max(1.0, timeout)) as r:
+        data = r.read(_RADIO_BYTE_CAP + 1)
+    if len(data) > _RADIO_BYTE_CAP:
+        raise ValueError("answer too large")
+    return json.loads(data)
 
-    Sources return relevance-ranked result lists that include entirely
-    unrelated releases, so every result is tiered client-side against the
-    query (see _radio_tier) — the API's count "accuracy" field describes
-    the RESULT-COUNT precision, not match quality, and is ignored. Order:
-    tier, then config source preference, then the source's own ranking.
-    Video "covers" (Apple motion art, .mp4) are skipped."""
-    body = json.dumps({"artist": artist, "album": album,
-                       "country": cfg.radio_cover_country,
-                       "sources": cfg.radio_cover_sources}).encode()
-    req = urllib.request.Request(_RADIO_SEARCH_URL, data=body,
-                                 headers=_RADIO_HEADERS)
+
+def _radio_itunes(cfg: Config, artist: str, album: str, timeout: float):
+    """(artist, album, big_url) from the iTunes Search API. Its artwork URL
+    names a size; ask the CDN for the display's size (it serves at most the
+    original)."""
+    q = urllib.parse.urlencode({"term": f"{artist} {album}", "entity": "album",
+                                "limit": 25, "country": cfg.radio_cover_country})
+    data = _radio_get_json("https://itunes.apple.com/search?" + q, timeout)
+    px = max(600, int(getattr(cfg, "cover_px", 1500) or 1500))
+    for r in data.get("results") or ():
+        art = r.get("artworkUrl100") or r.get("artworkUrl60") or ""
+        big = re.sub(r"/\d+x\d+(bb)?\.(jpg|png)$", f"/{px}x{px}bb.jpg", art)
+        if big.startswith("http"):
+            yield r.get("artistName") or "", r.get("collectionName") or "", big
+
+
+def _radio_deezer(cfg: Config, artist: str, album: str, timeout: float):
+    """(artist, album, big_url) from the Deezer search API (cover_xl,
+    1000 px)."""
+    clean = lambda t: t.replace('"', " ").strip()          # noqa: E731
+    q = urllib.parse.urlencode({"q": f'artist:"{clean(artist)}" album:"{clean(album)}"',
+                                "limit": 25})
+    data = _radio_get_json("https://api.deezer.com/search/album?" + q, timeout)
+    if data.get("error"):
+        raise ValueError(f"deezer: {data['error']}")
+    for r in data.get("data") or ():
+        big = r.get("cover_xl") or r.get("cover_big") or ""
+        if big.startswith("http"):
+            yield (r.get("artist") or {}).get("name") or "", r.get("title") or "", big
+
+
+_RADIO_SEARCHERS = {"itunes": _radio_itunes, "deezer": _radio_deezer}
+
+
+def _radio_cover_search(cfg: Config, artist: str, album: str):
+    """Search the configured stores for artist+album. Returns
+    ("ok", [(big_url, source, tier), ...])  matches, best first, max 5,
+    ("nomatch",)   when every source answered without one (definitive),
+    ("error", reason)  on a transport problem with no match (transient).
+
+    Stores return relevance-ranked lists that include unrelated releases,
+    so every result is tiered client-side against the query (see
+    _radio_tier). Order: tier, then config source preference, then the
+    store's own ranking."""
     deadline = time.monotonic() + cfg.radio_cover_timeout
-    results = {}      # source -> [(url, tier), ...] in the source's own order
-    done = set()
-    saw_events = False
-    complete = False  # stream ended on the server's terms (EOF / all done)
-    try:
-        with urllib.request.urlopen(req, timeout=cfg.radio_cover_timeout) as r:
-            seen = 0
-            while True:
-                # Bounded read: a plain `for raw in r` blocks in an UNLIMITED
-                # readline — a slow-drip response without newlines would hang
-                # the whole loop past any deadline. Capping the read length
-                # and re-checking the wall deadline after every read keeps
-                # the worst stall ~one socket timeout. An over-long line
-                # arrives fragmented, fails json.loads and is skipped.
-                raw = r.readline(8192)
-                if not raw:
-                    # Natural EOF: the server said all it will. Sources can
-                    # miss their done event (server-side outage) — still
-                    # definitive PROVIDED the top-preference source concluded
-                    # (it decides the pick anyway); a zero-done stream is the
-                    # bot-gate refusal text (non-JSONL) or a gutted response,
-                    # which must stay transient and get flagged.
-                    complete = cfg.radio_cover_sources[0] in done
-                    break
-                seen += len(raw)
-                if seen > _RADIO_BYTE_CAP or time.monotonic() > deadline:
-                    break
-                try:
-                    ev = json.loads(raw)
-                except ValueError:
-                    continue
-                src = ev.get("source", "")
-                typ = ev.get("type")
-                if typ in ("count", "done", "cover", "source"):
-                    saw_events = True
-                if typ == "done":
-                    done.add(src)
-                elif typ == "cover" and len(results.get(src, ())) < 10:
-                    info = ev.get("releaseInfo") or {}
-                    url = ev.get("bigCoverUrl") or ""
-                    path = url.split("?", 1)[0].lower()
-                    if (url.startswith("http")
-                            and not path.endswith(_RADIO_VIDEO_EXT)
-                            and "mvod.itunes.apple.com" not in url):
-                        tier = _radio_tier(artist, album,
-                                           info.get("artist") or "",
-                                           info.get("title") or "")
-                        if tier and (tier == 1
-                                     or cfg.radio_cover_loose_match):
-                            results.setdefault(src, []).append((url, tier))
-                if all(s in done for s in cfg.radio_cover_sources):
-                    complete = True
-                    break
-    except Exception as exc:  # noqa: BLE001  (URLError, SSL, timeout, HTTP…)
-        return ("error", str(exc))
-    # Best first: tier, then config source preference, then the source's own
-    # relevance order; dedup by URL (stores repeat editions).
+    results, errors = {}, []
+    for src in cfg.radio_cover_sources:
+        fn = _RADIO_SEARCHERS.get(src)
+        left = deadline - time.monotonic()
+        if fn is None or left <= 0:
+            if fn is not None:
+                errors.append(f"{src}: no time left")
+            continue
+        try:
+            got = []
+            for a_r, t_r, url in fn(cfg, artist, album, left):
+                tier = _radio_tier(artist, album, a_r, t_r)
+                if tier and (tier == 1 or cfg.radio_cover_loose_match):
+                    got.append((url, tier))
+                    if len(got) >= _RADIO_MAX_PER_SOURCE:
+                        break
+            results[src] = got
+        except Exception as exc:  # noqa: BLE001  (URLError, HTTP, JSON, timeout…)
+            errors.append(f"{src}: {exc}")
     cands, seen_urls = [], set()
     for tier in (1, 2, 3):
         for src in cfg.radio_cover_sources:
@@ -2605,12 +2594,9 @@ def _radio_cover_search(cfg: Config, artist: str, album: str):
     cands = cands[:5]
     if cands:
         return ("ok", cands)
-    if complete:
+    if not errors:
         return ("nomatch",)
-    if not saw_events:
-        # Loudly distinguishable: header mimicry may have stopped working.
-        return ("error", "no sources answered (API gate change?)")
-    return ("error", "search cut short (deadline/cap)")
+    return ("error", "; ".join(errors))
 
 
 def _radio_proxy_url(cfg: Config, big_url: str) -> str:
