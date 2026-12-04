@@ -2313,7 +2313,7 @@ def run(cfg: Config):
                         display.crossfade(art.surface, np, alpha,
                                           cfg.upgrade_fade_seconds,
                                           abort_check=lambda:
-                                          _events_pending(listener))
+                                          _events_urgent(listener))
                         # The fade ended on exactly the frame the render step
                         # would draw now: mark it drawn (a forced redraw was
                         # a second, invisible 0.4 s fade with the gl renderer).
@@ -2343,7 +2343,7 @@ def run(cfg: Config):
                     now, cfg, np, client, display, art,
                     lambda: _text_alpha(time.monotonic(), text_until,
                                         show_secs, fade),
-                    abort_fn=lambda: _events_pending(listener))
+                    abort_fn=lambda: _events_urgent(listener))
                 if painted:
                     # The radio cover is on screen as the render step would
                     # draw it: mark it drawn (no second, identical fade).
@@ -2564,6 +2564,46 @@ def _events_pending(listener) -> bool:
         return bool(select.select([listener.fileno()], [], [], 0)[0])
     except (OSError, ValueError):
         return False
+
+
+# Pushed CLI lines that change what the panel must show (as opposed to
+# metadata refreshes and playlist bookkeeping): a fade may be cut short for
+# these. Second/third token after the player id.
+_URGENT_EVENTS = {
+    ("playlist", "newsong"), ("playlist", "jump"), ("playlist", "index"),
+    ("playlist", "pause"), ("playlist", "stop"), ("playlist", "clear"),
+    ("playlist", "load"), ("playlist", "play"), ("playlist", "loadtracks"),
+    ("playlist", "playtracks"), ("pause", None), ("stop", None), ("play", None),
+    ("power", None), ("client", None),
+}
+
+
+def _urgent_line(line: str) -> bool:
+    toks = [unquote(t) for t in line.split()]
+    if len(toks) < 2:
+        return False
+    cmd, sub = toks[1], (toks[2] if len(toks) > 2 else None)
+    return (cmd, sub) in _URGENT_EVENTS or (cmd, None) in _URGENT_EVENTS
+
+
+def _events_urgent(listener) -> bool:
+    """Like _events_pending, but true only when a queued line is a track /
+    play-state / power change (peeked, not consumed). Spot On Connect pushes
+    frequent newmetadata and playlist bookkeeping lines; those must not cut
+    a 0.4 s upgrade fade into a hard jump — the loop handles them right
+    after the fade."""
+    if not _events_pending(listener):
+        return False
+    try:
+        data = listener._sock.recv(8192, socket.MSG_PEEK)
+    except BlockingIOError:
+        return False
+    except (OSError, AttributeError):
+        return True                    # the loop must look at the socket now
+    if not data:
+        return True                    # EOF: connection going down
+    text = data.decode("utf-8", "replace")
+    return any(_urgent_line(line) for line in text.split("\n") if line.strip())
 
 
 class _TrackArt:
