@@ -377,11 +377,66 @@ class LMSClient:
     def status(self, player: str) -> dict:
         # "-" = current track index; 1 item; tags for the fields we render.
         # a=artist l=album c=coverid K=artwork_url x=remote N=remote title
-        # Two playlist entries: [0] = the current track, [1] = the upcoming
-        # track (used to prefetch its cover so song changes swap instantly).
-        result = self.request(player, ["status", "-", 2, "tags:aclKxN"])
-        self._fill_library_artwork(result.get("playlist_loop") or [])
+        # u=url. Two playlist entries: [0] = the current track, [1] = the
+        # upcoming track (used to prefetch its cover so song changes swap
+        # instantly).
+        result = self.request(player, ["status", "-", 2, "tags:aclKxNu"])
+        loop = result.get("playlist_loop") or []
+        self._fill_library_artwork(loop)
+        if len(loop) == 1:
+            nxt = self._spoton_up_next(player, loop[0].get("url") or "")
+            if nxt is not None:
+                loop.append(nxt)
         return result
+
+    # Spotify Connect through Spot On keeps ONE track in the LMS playlist
+    # (the app owns the queue), so there is no [1] entry to prefetch from.
+    # Spot On knows the queue (its helper announces it; Home > Up Next) and
+    # serves it through the normal menu CLI in ~15 ms. Read it once per
+    # track: the entry after the one matching the current track's URL is
+    # the next track, with its artwork URL. Anything unexpected: no hint.
+    SPOTON_RETRY = 15.0       # s before asking again when the queue was empty
+    SPOTON_OFF = 600.0        # s to leave Spot On alone after a CLI error
+
+    def _spoton_up_next(self, player: str, cur_url: str):
+        if not cur_url.startswith("spoton://track:"):
+            return None
+        now = time.monotonic()
+        st = self.__dict__.setdefault("_upnext", {"off_until": 0.0, "menu_id": None, "cache": {}})
+        hit = st["cache"].get(player)
+        if hit and hit[0] == cur_url and (hit[1] is not None or now < hit[2]):
+            return hit[1]
+        if now < st["off_until"]:
+            return None
+        nxt = None
+        try:
+            if st["menu_id"] is None:
+                home = self.request(player, ["spoton", "items", 0, 60, "item_id:0", "want_url:1"])
+                for it in home.get("loop_loop") or []:
+                    if (it.get("type") == "link"
+                            and str(it.get("image") or "").endswith("SpotOn/html/images/playlist.png")):
+                        st["menu_id"] = str(it.get("id"))
+                        break
+                if st["menu_id"] is None:
+                    raise LookupError("no Up Next item in the Spot On Home menu")
+            items = self.request(player, ["spoton", "items", 0, 5,
+                                          f"item_id:{st['menu_id']}", "want_url:1"]).get("loop_loop") or []
+            urls = [it.get("url") for it in items]
+            if cur_url in urls:
+                i = urls.index(cur_url) + 1
+                if i < len(items) and str(items[i].get("url") or "").startswith("spoton://track:"):
+                    it = items[i]
+                    nxt = {"title": it.get("name", ""), "url": it.get("url"), "remote": 1,
+                           "artwork_url": it.get("image") or ""}
+            elif items:
+                st["menu_id"] = None          # queue answer without our track: re-find the item
+        except Exception as exc:  # noqa: BLE001  (Spot On absent / CLI changed)
+            st["off_until"] = now + self.SPOTON_OFF
+            print(f"[warn] Spot On Up Next unavailable ({exc}); "
+                  f"no Connect prefetch for {self.SPOTON_OFF / 60:.0f} min", flush=True)
+            return None
+        st["cache"][player] = (cur_url, nxt, now + self.SPOTON_RETRY)
+        return nxt
 
     # Online-library tracks (albums a streaming plugin such as Spot On
     # imported into the LMS database) are real DB rows: positive id,
