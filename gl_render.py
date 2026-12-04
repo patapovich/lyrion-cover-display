@@ -48,7 +48,7 @@ def mem_available_mb():
 
 
 # A next-track backdrop is computed ahead (prewarm) only above this.
-PREWARM_FLOOR_MB = 80
+PREWARM_FLOOR_MB = 65
 
 # Below this, building another GPU entry could push the 512 MB Pi into
 # reclaim / CMA migration stalls (the whole box freezes, ssh included).
