@@ -93,6 +93,20 @@ def _load_gl():
 # textures, programs
 # --------------------------------------------------------------------------- #
 
+def _fit_within(w, h, limit):
+    """(w', h') scaled down to fit a limit x limit square, aspect kept, or
+    None when it already fits. A cover larger than the canvas side cannot be
+    scaled on the GPU: the two-pass smoothscale stages (target w, source h)
+    in a canvas-sized texture, and a 2160 px cover on a 1536x2048 canvas
+    failed every frame (AssertionError (1536, 2160, 1536, 2048)), freezing
+    the screen on the previous cover. Covers arrive sized by LMS
+    (cover_px), so this is a guard for a source that skipped the resize."""
+    if w <= limit and h <= limit:
+        return None
+    s = limit / max(w, h)
+    return max(1, round(w * s)), max(1, round(h * s))
+
+
 class Texture:
     """An RGBA8 texture. (w, h) is the logical image inside the allocation
     (aw, ah): passes write and read only the logical part, so one allocation
@@ -1037,6 +1051,9 @@ def make_display(base_cls, cfg):
         def _upload_cover(self, cover):
             """The cover into `spare` (every intermediate of the scaling and
             backdrop passes fits in it); a cover too big gets its own."""
+            fit = _fit_within(*cover.get_size(), min(self.cw, self.ch))
+            if fit is not None:
+                cover = self.pygame.transform.smoothscale(cover, fit)
             w, h = cover.get_size()
             if w <= self.spare.aw and h <= self.spare.ah:
                 return self.spare.upload_surface(cover)

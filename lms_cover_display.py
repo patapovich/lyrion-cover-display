@@ -634,6 +634,12 @@ _SCDN_MARK_LO = "i.scdn.co%2Fimage%2F" + _SCDN_FAST
 _SCDN_FAST_ID = re.compile(r"i\.scdn\.co%2Fimage%2F(" + _SCDN_FAST + r"[0-9a-f]{24})(?=/|%|$)")
 
 
+# A bare imageproxy name, no size spec: LMS answers it with a 301 to the
+# remote original. Stream plugins hand art over as image.png, image.jpg, …
+# (the RadioHelsinki plugin: a 2160 px programme cover as image.jpg).
+_PROXY_BARE = re.compile(r"^(imageproxy/.+/)image\.(?:png|jpe?g|gif|webp)$", re.I)
+
+
 def _img_spec(cfg: Config) -> str:
     # LMS size-spec filename: server-side fetch+resize, .png = lossless
     # (see the _art_url docstring for the full rationale). ONE place to
@@ -695,8 +701,9 @@ def _art_url(cfg: Config, track: dict):
             url = _imageproxy_url(cfg, artwork_url)
         else:
             rel = artwork_url.lstrip("/")
-            if rel.startswith("imageproxy/") and rel.endswith("/image.png"):
-                rel = rel[:-len("image.png")] + _img_spec(cfg)
+            bare = _PROXY_BARE.match(rel)
+            if bare:
+                rel = bare.group(1) + _img_spec(cfg)
             url = f"{cfg.base_url}/{rel}"
         if _SCDN_MARK_HI in url:
             return key, url.replace(_SCDN_HIRES, _SCDN_FAST, 1), url

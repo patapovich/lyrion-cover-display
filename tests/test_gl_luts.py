@@ -68,5 +68,20 @@ class TestExpandModel(unittest.TestCase):
         self.assertTrue(all(0 <= v <= 255 for v in out))
 
 
+
+@unittest.skipIf(g is None, "gl_render not importable")
+class TestFitWithin(unittest.TestCase):
+    def test_fits(self):
+        self.assertIsNone(g._fit_within(1536, 1536, 1536))
+        self.assertIsNone(g._fit_within(600, 600, 1536))
+
+    def test_square_too_big(self):
+        self.assertEqual(g._fit_within(2160, 2160, 1536), (1536, 1536))
+
+    def test_aspect_kept(self):
+        self.assertEqual(g._fit_within(3000, 2000, 1536), (1536, 1024))
+        self.assertEqual(g._fit_within(1000, 4000, 1536), (384, 1536))
+
+
 if __name__ == "__main__":
     unittest.main()

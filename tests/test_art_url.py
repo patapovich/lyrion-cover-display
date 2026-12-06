@@ -46,6 +46,26 @@ class TestArtUrl(unittest.TestCase):
         self.assertEqual(h, "")
         self.assertTrue(u.endswith("_o.png"))
 
+    def test_bare_jpg_gets_size_spec(self):
+        # RadioHelsinki hands its covers over as image.jpg (inner URL not
+        # even encoded); unsized, LMS 301s the Pi to the remote original.
+        art = ("/imageproxy/https://www.radiohelsinki.fi/wp-content/uploads/"
+               "2017/02/programme.jpg/image.jpg")
+        _, u, h = mod._art_url(CFG, {"artwork_url": art})
+        self.assertEqual(u, "http://lms:9000/imageproxy/https://www.radiohelsinki.fi/"
+                            "wp-content/uploads/2017/02/programme.jpg/image_1200x1200_o.png")
+        self.assertEqual(h, "")
+
+    def test_bare_encoded_jpg_gets_size_spec(self):
+        _, u, _ = mod._art_url(CFG, {"artwork_url":
+            "/imageproxy/https%3A%2F%2Fis1-ssl.mzstatic.com%2Fx%2F600x600bb.jpg/image.jpg"})
+        self.assertTrue(u.endswith("600x600bb.jpg/image_1200x1200_o.png"), u)
+
+    def test_sized_proxy_name_kept(self):
+        art = "/imageproxy/https%3A%2F%2Fradio.example%2Flogo.png/image_300x300_o.png"
+        _, u, _ = mod._art_url(CFG, {"artwork_url": art})
+        self.assertEqual(u, "http://lms:9000" + art)
+
     def test_coverid(self):
         k, u, h = mod._art_url(CFG, {"coverid": "42"})
         self.assertEqual(k, "cid:42")
